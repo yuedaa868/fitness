@@ -7,6 +7,9 @@ import 'package:flutter/material.dart';
 ///     └ Stack
 ///         ├ Positioned  导航条本体（高 80，底部对齐）
 ///         └ Positioned  中间凸起的圆按钮（向上偏移 42，盖住导航条上沿）
+///
+/// 训练详情页不再作为 tab，而是通过中间的圆按钮 / 动作列表
+/// 用 Navigator.push 打开，这样每个动作都能带上自己的配置参数。
 class AppBottomNav extends StatelessWidget {
   const AppBottomNav({
     super.key,
@@ -15,9 +18,11 @@ class AppBottomNav extends StatelessWidget {
     required this.onAddTap,
   });
 
-  /// 当前选中的项：0 首页 / 1 统计 / 2 记录 / 3 我的
+  /// 当前选中的项：0 首页 / 1 统计 / 2 我的
   final int currentIndex;
   final ValueChanged<int> onTap;
+
+  /// 中间凸起按钮：开始训练（选择动作）
   final VoidCallback onAddTap;
 
   @override
@@ -48,8 +53,7 @@ class AppBottomNav extends StatelessWidget {
                   _buildItem(cs, 1, Icons.bar_chart_outlined, Icons.bar_chart, '统计'),
                   // 给中间的凸起按钮留出空位（72 = 56 按钮 + 两侧空隙）
                   const SizedBox(width: 72),
-                  _buildItem(cs, 2, Icons.list_alt_outlined, Icons.list_alt, '记录'),
-                  _buildItem(cs, 3, Icons.person_outline, Icons.person, '我的'),
+                  _buildItem(cs, 2, Icons.person_outline, Icons.person, '我的'),
                 ],
               ),
             ),
@@ -79,7 +83,7 @@ class AppBottomNav extends StatelessWidget {
                       ),
                     ],
                   ),
-                  child: Icon(Icons.add, color: cs.onPrimary, size: 26),
+                  child: Icon(Icons.play_arrow, color: cs.onPrimary, size: 30),
                 ),
               ),
             ),

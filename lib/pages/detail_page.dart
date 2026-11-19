@@ -1,55 +1,118 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:gradient_circular_slider/gradient_circular_slider.dart';
 
+import '../models/body_part.dart';
+import '../models/exercise_config.dart';
+import '../services/preferences_service.dart';
 import '../widgets/body_silhouette.dart';
-import 'home_page.dart';
 
-/// 详情页：巨型圆形训练环 + 休息倒计时
+/// 训练详情页：可拖动的圆环 + 可编辑的重量/次数/休息 + 休息倒计时。
 ///
-/// 这里是 StatefulWidget，用最基础的 setState 管理三个局部状态：
-///   _doneSets      已完成组数
-///   _showRest      是否显示休息浮层
-///   _restSeconds   剩余秒数
+/// 每个动作都通过 [config] 传入自己的配置，页面不再写死"卧推"。
+/// 任何修改都会立刻写回 shared_preferences，返回列表后副标题同步更新。
 class DetailPage extends StatefulWidget {
-  const DetailPage({super.key});
+  const DetailPage({super.key, required this.config});
+
+  final ExerciseConfig config;
 
   @override
   State<DetailPage> createState() => _DetailPageState();
 }
 
 class _DetailPageState extends State<DetailPage> {
-  static const int _totalSets = 5;
-  int _doneSets = 3;
+  late ExerciseConfig _config;
+
+  /// 已完成组数（每次进入详情从头开始）
+  int _doneSets = 0;
 
   bool _showRest = false;
-  int _restSeconds = 78;
-  static const int _restTotal = 90;
+  int _restSeconds = 0;
+
+  /// 本轮休息的起始秒数，作为进度条分母（用户中途 ±15s 不会让进度失真）
+  int _restStartSeconds = 1;
 
   Timer? _timer;
+  Timer? _persistDebounce;
 
+  /// 圆环是否有尚未落盘的修改（用于退出前补写）
+  bool _dirty = false;
+
+  int get _totalSets => _config.targetSets;
   bool get _isFinished => _doneSets >= _totalSets;
+
+  @override
+  void initState() {
+    super.initState();
+    _config = widget.config;
+  }
 
   @override
   void dispose() {
     _timer?.cancel();
+    _persistDebounce?.cancel();
+    // 防抖还没触发就退出详情时，补一次落盘，避免最后一次拖动丢失
+    if (_dirty) {
+      // 页面已销毁，无需等待结果；ignore() 避免持久化异常变成未处理异步错误
+      PreferencesService.instance.updateExercise(_config).ignore();
+    }
     super.dispose();
   }
+
+  // ---------------------------------------------------------------------------
+  // 持久化
+  // ---------------------------------------------------------------------------
+
+  Future<void> _persist() async {
+    _dirty = false;
+    await PreferencesService.instance.updateExercise(_config);
+  }
+
+  /// 圆环的「点击中心直接输入数值」只会触发 onChanged，不会触发 onChangeEnd，
+  /// 所以这里用防抖落盘：拖动时不会每帧写盘，点击输入也能持久化。
+  void _schedulePersist() {
+    _dirty = true;
+    _persistDebounce?.cancel();
+    _persistDebounce = Timer(const Duration(milliseconds: 400), _persist);
+  }
+
+  void _flushPersist() {
+    _persistDebounce?.cancel();
+    _persist();
+  }
+
+  void _apply(ExerciseConfig next) {
+    setState(() {
+      _config = next;
+      if (_doneSets > _config.targetSets) {
+        _doneSets = _config.targetSets;
+      }
+    });
+    _persist();
+  }
+
+  // ---------------------------------------------------------------------------
+  // 完成一组 + 休息倒计时
+  // ---------------------------------------------------------------------------
 
   void _completeSet() {
     if (_isFinished) return;
     setState(() {
       _doneSets++;
       if (_isFinished) {
-        _showRest = false;
         _restSeconds = 0;
+        _showRest = false;
       } else {
-        _restSeconds = _restTotal;
+        _restSeconds = _config.restSeconds;
+        _restStartSeconds = _config.restSeconds == 0 ? 1 : _config.restSeconds;
         _showRest = true;
       }
     });
+    _timer?.cancel();
+
     if (_isFinished) {
-      _timer?.cancel();
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
           content: Text('🎉 全部完成！太棒了！'),
@@ -58,7 +121,7 @@ class _DetailPageState extends State<DetailPage> {
       );
       return;
     }
-    _timer?.cancel();
+
     _timer = Timer.periodic(const Duration(seconds: 1), (Timer t) {
       if (!mounted) return;
       setState(() {
@@ -74,7 +137,7 @@ class _DetailPageState extends State<DetailPage> {
 
   void _adjustRest(int delta) {
     setState(() {
-      _restSeconds = (_restSeconds + delta).clamp(0, 300);
+      _restSeconds = (_restSeconds + delta).clamp(0, 600);
     });
   }
 
@@ -83,6 +146,163 @@ class _DetailPageState extends State<DetailPage> {
     setState(() => _showRest = false);
   }
 
+  void _resetSession() {
+    _timer?.cancel();
+    setState(() {
+      _doneSets = 0;
+      _showRest = false;
+      _restSeconds = 0;
+    });
+  }
+
+  // ---------------------------------------------------------------------------
+  // 编辑弹窗
+  // ---------------------------------------------------------------------------
+
+  /// 数字输入弹窗：只允许数字/小数点，越界或非法时在输入框内提示错误
+  Future<void> _editNumber({
+    required String title,
+    required String unit,
+    required double initial,
+    required bool decimal,
+    required double min,
+    required double max,
+    required ValueChanged<double> onSaved,
+  }) async {
+    final controller = TextEditingController(
+      text: decimal ? initial.toStringAsFixed(1) : initial.toInt().toString(),
+    );
+    String? errorText;
+
+    final double? result = await showDialog<double>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) => AlertDialog(
+          title: Text('修改$title'),
+          content: TextField(
+            controller: controller,
+            autofocus: true,
+            keyboardType: TextInputType.numberWithOptions(decimal: decimal),
+            inputFormatters: [
+              FilteringTextInputFormatter.allow(
+                decimal ? RegExp(r'[0-9.]') : RegExp(r'[0-9]'),
+              ),
+            ],
+            decoration: InputDecoration(
+              labelText: title,
+              suffixText: unit,
+              errorText: errorText,
+              helperText: '范围 ${min.toInt()}–${max.toInt()}',
+              border: const OutlineInputBorder(),
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              onPressed: () {
+                final raw = controller.text.trim();
+                final value = double.tryParse(raw);
+
+                if (value == null || !value.isFinite) {
+                  setDialogState(() => errorText = '请输入数字');
+                  return;
+                }
+                if (value < min || value > max) {
+                  setDialogState(
+                    () => errorText = '范围 ${min.toInt()}–${max.toInt()}',
+                  );
+                  return;
+                }
+                Navigator.pop(ctx, value);
+              },
+              child: const Text('保存'),
+            ),
+          ],
+        ),
+      ),
+    );
+
+    // 弹窗关闭后再回到本页，可能已在返回途中
+    if (!mounted) return;
+    if (result != null) onSaved(result);
+  }
+
+  void _editWeight() {
+    _editNumber(
+      title: '重量',
+      unit: 'kg',
+      initial: _config.weightKg,
+      decimal: true,
+      min: 0,
+      max: 1000,
+      onSaved: (v) => _apply(_config.copyWith(weightKg: v)),
+    );
+  }
+
+  void _editReps() {
+    _editNumber(
+      title: '次数',
+      unit: '次',
+      initial: _config.reps.toDouble(),
+      decimal: false,
+      min: 1,
+      max: 100,
+      onSaved: (v) => _apply(_config.copyWith(reps: v.toInt())),
+    );
+  }
+
+  void _editRest() {
+    _editNumber(
+      title: '休息时长',
+      unit: '秒',
+      initial: _config.restSeconds.toDouble(),
+      decimal: false,
+      min: 0,
+      max: 600,
+      onSaved: (v) => _apply(_config.copyWith(restSeconds: v.toInt())),
+    );
+  }
+
+  void _editName() {
+    final controller = TextEditingController(text: _config.name);
+    showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('修改动作名称'),
+        content: TextField(
+          controller: controller,
+          autofocus: true,
+          decoration: const InputDecoration(
+            labelText: '名称',
+            border: OutlineInputBorder(),
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () {
+              final name = controller.text.trim();
+              if (name.isEmpty) return;
+              Navigator.pop(ctx);
+              _apply(_config.copyWith(name: name));
+            },
+            child: const Text('保存'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  // ---------------------------------------------------------------------------
+  // UI
+  // ---------------------------------------------------------------------------
+
   @override
   Widget build(BuildContext context) {
     final ColorScheme cs = Theme.of(context).colorScheme;
@@ -90,15 +310,19 @@ class _DetailPageState extends State<DetailPage> {
     return Scaffold(
       appBar: AppBar(
         centerTitle: true,
-        title: Text(_isFinished ? '卧推 · 训练完成 ✅' : '卧推 · 第 ${_doneSets + 1} 组'),
+        title: Text(
+          _isFinished ? '${_config.name} · 训练完成 ✅' : _config.name,
+        ),
         actions: [
           IconButton(
-            onPressed: () {
-              ScaffoldMessenger.of(context).showSnackBar(
-                const SnackBar(content: Text('更多选项（功能开发中）')),
-              );
-            },
-            icon: const Icon(Icons.more_vert),
+            onPressed: _editName,
+            icon: const Icon(Icons.edit_outlined),
+            tooltip: '修改名称',
+          ),
+          IconButton(
+            onPressed: _resetSession,
+            icon: const Icon(Icons.restart_alt),
+            tooltip: '重置本次训练',
           ),
         ],
       ),
@@ -108,20 +332,12 @@ class _DetailPageState extends State<DetailPage> {
             padding: const EdgeInsets.only(bottom: 16),
             children: [
               _buildExerciseCard(cs),
-              _buildRing(cs),
-              _buildWeightRepCards(cs),
-              Padding(
-                padding: const EdgeInsets.only(bottom: 24),
-                child: Text(
-                  _isFinished
-                      ? '🏆 历史最佳: 80kg × 12次 · 本次追平重量 PR'
-                      : '🏆 历史最佳: 80kg × 12次 · 本次追平重量 PR',
-                  textAlign: TextAlign.center,
-                  style: TextStyle(fontSize: 13, color: cs.onSurfaceVariant),
-                ),
-              ),
+              _buildRingCard(cs),
+              _buildStatCards(cs),
+              _buildRestCard(cs),
+              const SizedBox(height: 8),
               _buildCompleteButton(),
-              if (_isFinished) _buildBackToHome(cs),
+              if (_isFinished) _buildBackButton(cs),
             ],
           ),
           if (_showRest && !_isFinished) _buildRestOverlay(cs),
@@ -146,26 +362,33 @@ class _DetailPageState extends State<DetailPage> {
             CircleAvatar(
               radius: 22,
               backgroundColor: cs.primaryContainer,
-              child: const BodySilhouette(part: BodyPart.chest, size: 36),
+              child: BodySilhouette(part: _config.bodyPart, size: 36),
             ),
             const SizedBox(width: 12),
-            Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  '卧推 Bench Press',
-                  style: TextStyle(
-                    fontSize: 18,
-                    fontWeight: FontWeight.w600,
-                    color: cs.onSurface,
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    _config.name,
+                    style: TextStyle(
+                      fontSize: 18,
+                      fontWeight: FontWeight.w600,
+                      color: cs.onSurface,
+                    ),
                   ),
-                ),
-                const SizedBox(height: 2),
-                Text(
-                  '胸部 · 推类动作',
-                  style: TextStyle(fontSize: 13, color: cs.onSurfaceVariant),
-                ),
-              ],
+                  const SizedBox(height: 2),
+                  Text(
+                    '${_config.bodyPart.label} · ${_config.bodyPart.englishLabel}',
+                    style: TextStyle(fontSize: 13, color: cs.onSurfaceVariant),
+                  ),
+                ],
+              ),
+            ),
+            IconButton(
+              onPressed: _editName,
+              icon: const Icon(Icons.edit_outlined, size: 20),
+              color: cs.onSurfaceVariant,
             ),
           ],
         ),
@@ -173,120 +396,169 @@ class _DetailPageState extends State<DetailPage> {
     );
   }
 
-  Widget _buildRing(ColorScheme cs) {
-    final double progress = _doneSets / _totalSets;
-
+  /// 圆环卡片：拖动节点改目标组数
+  Widget _buildRingCard(ColorScheme cs) {
     return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 8),
-      child: Center(
-        child: SizedBox(
-          width: 280,
-          height: 280,
-          child: Stack(
-            alignment: Alignment.center,
-            children: [
-              Container(
-                width: 230,
-                height: 230,
-                decoration: BoxDecoration(
-                  shape: BoxShape.circle,
-                  border: Border.all(color: cs.surfaceContainerHigh, width: 16),
+      padding: const EdgeInsets.symmetric(vertical: 4),
+      child: Column(
+        children: [
+          SizedBox(
+            width: 300,
+            height: 300,
+            child: Stack(
+              alignment: Alignment.center,
+              children: [
+                GradientCircularSlider(
+                  minValue: 1,
+                  maxValue: 20,
+                  initialValue: _totalSets.toDouble(),
+                  shouldClampToInteger: true,
+                  decimalPrecision: 0,
+                  prefix: '',
+                  ringThickness: 16,
+                  knobRadius: 15,
+                  knobColor: cs.primary,
+                  gradientColors: [cs.primary, cs.tertiary],
+                  ringBackgroundColor: cs.surfaceContainerHigh,
+                  enableHaptics: true,
+                  labelText: '组',
+                  labelStyle: TextStyle(
+                    fontSize: 14,
+                    color: cs.onSurfaceVariant,
+                  ),
+                  onChanged: (value) {
+                    // 拖动 / 中心输入过程中只更新内存，用防抖落盘
+                    final next = value.round().clamp(1, 20);
+                    if (next == _config.targetSets) return;
+                    setState(() {
+                      _config = _config.copyWith(targetSets: next);
+                      if (_doneSets > next) _doneSets = next;
+                    });
+                    _schedulePersist();
+                  },
+                  onChangeEnd: _flushPersist,
                 ),
-              ),
-              SizedBox(
-                width: 230,
-                height: 230,
-                child: CircularProgressIndicator(
-                  value: progress,
-                  strokeWidth: 16,
-                  color: cs.primary,
-                  backgroundColor: Colors.transparent,
-                ),
-              ),
-              _tick(left: 133, top: 26, done: true, cs: cs),
-              _tick(left: 235, top: 100, done: true, cs: cs),
-              _tick(left: 196, top: 220, done: _doneSets > 2, cs: cs),
-              _tick(left: 72, top: 222, done: _doneSets > 3, cs: cs, small: true),
-              _tick(left: 33, top: 102, done: _doneSets > 4, cs: cs, small: true),
-              Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Text(
-                    _isFinished ? '训练完成' : '正在进行',
-                    style: TextStyle(fontSize: 14, color: cs.onSurfaceVariant),
-                  ),
-                  const SizedBox(height: 2),
-                  Row(
-                    mainAxisSize: MainAxisSize.min,
-                    crossAxisAlignment: CrossAxisAlignment.end,
-                    children: [
-                      Text(
-                        '$_doneSets',
-                        style: TextStyle(
-                          fontSize: 56,
-                          fontWeight: FontWeight.w700,
-                          height: 1,
-                          color: cs.primary,
-                        ),
-                      ),
-                      Padding(
-                        padding: const EdgeInsets.only(bottom: 6),
-                        child: Text(
-                          '/$_totalSets',
-                          style: TextStyle(
-                            fontSize: 28,
-                            fontWeight: FontWeight.w500,
-                            color: cs.onSurfaceVariant,
-                          ),
-                        ),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 4),
-                  Text(
-                    _isFinished ? '全部 5 组 ✓' : '第 $_doneSets 组',
-                    style: TextStyle(fontSize: 18, color: cs.onSurfaceVariant),
-                  ),
-                ],
-              ),
-              Positioned(
-                top: 0,
-                right: 4,
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.end,
-                  children: [
-                    const Icon(
-                      Icons.emoji_events,
-                      size: 30,
-                      color: Color(0xFFD4AF37),
+                // 圆环中心下方的完成进度（圆环本来就是透明中心，避免遮挡）
+                Positioned(
+                  bottom: 44,
+                  child: Text(
+                    '已完成 $_doneSets / $_totalSets 组',
+                    style: TextStyle(
+                      fontSize: 15,
+                      fontWeight: FontWeight.w500,
+                      color: _isFinished ? cs.primary : cs.onSurfaceVariant,
                     ),
-                    Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 8,
-                        vertical: 3,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          Text(
+            '拖动圆环节点可调整目标组数（1–20）',
+            style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildStatCards(ColorScheme cs) {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 12, 16, 8),
+      child: Row(
+        children: [
+          Expanded(
+            child: _statCard(
+              cs,
+              label: '重量',
+              value: _config.weightKg.toStringAsFixed(
+                _config.weightKg % 1 == 0 ? 0 : 1,
+              ),
+              unit: 'kg',
+              onTap: _editWeight,
+            ),
+          ),
+          const SizedBox(width: 12),
+          Expanded(
+            child: _statCard(
+              cs,
+              label: '次数',
+              value: '${_config.reps}',
+              unit: '次',
+              onTap: _editReps,
+            ),
+          ),
+          const SizedBox(width: 12),
+          Expanded(
+            child: _statCard(
+              cs,
+              label: '组间休息',
+              value: '${_config.restSeconds}',
+              unit: '秒',
+              onTap: _editRest,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _statCard(
+    ColorScheme cs, {
+    required String label,
+    required String value,
+    required String unit,
+    required VoidCallback onTap,
+  }) {
+    return Material(
+      color: cs.surfaceContainerHigh,
+      borderRadius: BorderRadius.circular(12),
+      child: InkWell(
+        onTap: onTap,
+        borderRadius: BorderRadius.circular(12),
+        child: Container(
+          padding: const EdgeInsets.symmetric(vertical: 14, horizontal: 8),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(12),
+            border: Border.all(color: cs.outlineVariant),
+          ),
+          child: Column(
+            children: [
+              Text(
+                label,
+                style: TextStyle(
+                  fontSize: 12,
+                  letterSpacing: 0.5,
+                  color: cs.onSurfaceVariant,
+                ),
+              ),
+              const SizedBox(height: 4),
+              RichText(
+                text: TextSpan(
+                  children: [
+                    TextSpan(
+                      text: value,
+                      style: TextStyle(
+                        fontSize: 26,
+                        fontWeight: FontWeight.w700,
+                        height: 1.1,
+                        color: cs.onSurface,
                       ),
-                      decoration: BoxDecoration(
-                        gradient: const LinearGradient(
-                          colors: [
-                            Color(0xFFD4AF37),
-                            Color(0xFFF5E663),
-                            Color(0xFFD4AF37),
-                          ],
-                        ),
-                        borderRadius: BorderRadius.circular(4),
-                      ),
-                      child: const Text(
-                        '新 PR!',
-                        style: TextStyle(
-                          fontSize: 11,
-                          fontWeight: FontWeight.w700,
-                          letterSpacing: 1,
-                          color: Color(0xFF5D4E00),
-                        ),
+                    ),
+                    TextSpan(
+                      text: unit,
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: cs.onSurfaceVariant,
                       ),
                     ),
                   ],
                 ),
+              ),
+              const SizedBox(height: 4),
+              Text(
+                '点击修改',
+                style: TextStyle(fontSize: 10, color: cs.primary),
               ),
             ],
           ),
@@ -295,87 +567,33 @@ class _DetailPageState extends State<DetailPage> {
     );
   }
 
-  Widget _tick({
-    required double left,
-    required double top,
-    required bool done,
-    required ColorScheme cs,
-    bool small = false,
-  }) {
-    final double d = done ? 14 : 10;
-    return Positioned(
-      left: left + (small ? 2 : 0),
-      top: top + (small ? 2 : 0),
-      child: Container(
-        width: d,
-        height: d,
-        decoration: BoxDecoration(
-          color: done ? cs.primary : cs.outlineVariant,
-          shape: BoxShape.circle,
-          boxShadow: done
-              ? [
-                  BoxShadow(
-                    color: cs.surfaceContainerLow,
-                    spreadRadius: 3,
-                    blurRadius: 0,
-                  ),
-                ]
-              : null,
-        ),
-      ),
-    );
-  }
-
-  Widget _buildWeightRepCards(ColorScheme cs) {
+  Widget _buildRestCard(ColorScheme cs) {
     return Padding(
-      padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
+      padding: const EdgeInsets.symmetric(horizontal: 16),
       child: Row(
         children: [
-          Expanded(child: _statCard(cs, '重量', '80', 'kg')),
-          const SizedBox(width: 12),
-          Expanded(child: _statCard(cs, '次数', '6', '次')),
-        ],
-      ),
-    );
-  }
-
-  Widget _statCard(ColorScheme cs, String label, String value, String unit) {
-    return Container(
-      padding: const EdgeInsets.symmetric(vertical: 16, horizontal: 12),
-      decoration: BoxDecoration(
-        color: cs.surfaceContainerHigh,
-        borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: cs.outlineVariant),
-      ),
-      child: Column(
-        children: [
+          Icon(Icons.timer_outlined, size: 18, color: cs.onSurfaceVariant),
+          const SizedBox(width: 8),
           Text(
-            label,
-            style: TextStyle(
-              fontSize: 12,
-              letterSpacing: 0.5,
-              color: cs.onSurfaceVariant,
-            ),
+            '组间休息 ${_config.restSeconds} 秒',
+            style: TextStyle(fontSize: 13, color: cs.onSurfaceVariant),
           ),
-          const SizedBox(height: 4),
-          RichText(
-            text: TextSpan(
-              children: [
-                TextSpan(
-                  text: value,
-                  style: TextStyle(
-                    fontSize: 36,
-                    fontWeight: FontWeight.w700,
-                    height: 1,
-                    color: cs.onSurface,
-                  ),
-                ),
-                TextSpan(
-                  text: unit,
-                  style: TextStyle(fontSize: 14, color: cs.onSurfaceVariant),
-                ),
-              ],
+          const Spacer(),
+          TextButton(
+            onPressed: () => _apply(
+              _config.copyWith(
+                restSeconds: (_config.restSeconds - 15).clamp(0, 600),
+              ),
             ),
+            child: const Text('−15s'),
+          ),
+          TextButton(
+            onPressed: () => _apply(
+              _config.copyWith(
+                restSeconds: (_config.restSeconds + 15).clamp(0, 600),
+              ),
+            ),
+            child: const Text('+15s'),
           ),
         ],
       ),
@@ -385,10 +603,10 @@ class _DetailPageState extends State<DetailPage> {
   Widget _buildCompleteButton() {
     return Center(
       child: Padding(
-        padding: const EdgeInsets.only(bottom: 24),
+        padding: const EdgeInsets.only(bottom: 8),
         child: SizedBox(
-          width: 200,
-          height: 200,
+          width: 180,
+          height: 180,
           child: FilledButton(
             onPressed: _isFinished ? null : _completeSet,
             style: FilledButton.styleFrom(
@@ -402,7 +620,15 @@ class _DetailPageState extends State<DetailPage> {
                 const SizedBox(height: 4),
                 Text(
                   _isFinished ? '已完成' : '完成本组',
-                  style: const TextStyle(fontSize: 22, fontWeight: FontWeight.w600),
+                  style: const TextStyle(
+                    fontSize: 20,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+                const SizedBox(height: 2),
+                Text(
+                  '$_doneSets / $_totalSets',
+                  style: const TextStyle(fontSize: 13),
                 ),
               ],
             ),
@@ -412,25 +638,22 @@ class _DetailPageState extends State<DetailPage> {
     );
   }
 
-  Widget _buildBackToHome(ColorScheme cs) {
+  Widget _buildBackButton(ColorScheme cs) {
     return Padding(
-      padding: const EdgeInsets.only(top: 0, bottom: 32),
+      padding: const EdgeInsets.only(bottom: 24),
       child: Center(
         child: OutlinedButton.icon(
-          onPressed: () {
-            // Shell 的 index 0 是首页
-            final shell = context.findAncestorStateOfType<HomePageState>();
-            shell?.setState(() => shell.tabIndex = 0);
-          },
-          icon: const Icon(Icons.home),
-          label: const Text('回到首页，开始下一组训练 →'),
+          onPressed: () => Navigator.pop(context),
+          icon: const Icon(Icons.arrow_back),
+          label: const Text('返回动作列表'),
         ),
       ),
     );
   }
 
   Widget _buildRestOverlay(ColorScheme cs) {
-    final double restProgress = _restSeconds / _restTotal;
+    final double restProgress =
+        (_restSeconds / _restStartSeconds).clamp(0.0, 1.0);
 
     return Positioned.fill(
       child: Container(

@@ -1,7 +1,6 @@
 import 'package:flutter/material.dart';
 
-/// 训练部位（决定哪个部位被红色填涂）
-enum BodyPart { chest, back, legs, shoulders, arms }
+import '../models/body_part.dart';
 
 /// 简笔画人形剪影图标。
 ///
